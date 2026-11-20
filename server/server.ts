@@ -395,6 +395,15 @@ const runServer = async () => {
 	app.use(systemRoutes(transcriptions, { requireSession, requireCsrfHeader }));
 	// Model files for the desktop app, for signed-in users; off until IDTAP_MODELS_DIR names a pack.
 	app.use(modelRoutes({ requireSession }));
+	// Model transcription for the web app (cookie sign-in): the /api/transcribe routes under /session.
+	// The sign-in and CSRF checks are scoped to /session/transcribe so other /session routes are untouched.
+	{
+	  const sessionTranscribe = express.Router();
+	  sessionTranscribe.use('/transcribe', requireSession,
+	    (req, res, next) => (req.method === 'GET' ? next() : requireCsrfHeader(req, res, next)));
+	  sessionTranscribe.use(transcribeUserRoutes(transcribeCollections, undefined, 'session'));
+	  app.use('/session', sessionTranscribe);
+	}
 
 	app.post('/updateTranscription', requireSession, requireCsrfHeader, async (req, res) => {
 	  // updates a transcription
