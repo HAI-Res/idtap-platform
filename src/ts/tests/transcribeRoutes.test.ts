@@ -77,7 +77,7 @@ describe('starting a job', () => {
   test('the owner of a recording can start one; a second is refused while it runs', async () => {
     const r = await request(app()).post('/api/transcribe').send(body);
     expect(r.status).toBe(200);
-    expect(c.transcribeJobs.docs[0]).toMatchObject({ userID: OWNER.toString(), status: 'queued', params: { model: 'student', tonic: 220, voice: 'F', separate: true } });
+    expect(c.transcribeJobs.docs[0]).toMatchObject({ userID: OWNER.toString(), status: 'queued', params: { model: 'syllable-refiner', tonic: 220, voice: 'F', separate: true } });   // sent under the old id
     expect((await request(app()).post('/api/transcribe').send(body)).status).toBe(409);
   });
 
@@ -101,6 +101,30 @@ describe('starting a job', () => {
     expect((await post({ ...body, recordingId: new ObjectId().toString() })).status).toBe(404);
     c.audioRecordings.docs[0].duration = 4000;
     expect((await post(body)).status).toBe(413);
+  });
+
+  test('model ids: the new ones and the old ones mean the same; a language is checked and kept', async () => {
+    const post = (b: any) => request(app()).post('/api/transcribe').send({ recordingId: REC.toString(), tonic: 220, ...b });
+    expect((await post({ model: 'syllable-refiner', language: 'klingon' })).status).toBe(400);
+    expect((await post({ model: 'hindustani-ml' })).status).toBe(400);
+    const r = await post({ model: 'syllable-refiner', language: 'yue-jyutping' });
+    expect(r.status).toBe(200);
+    expect(c.transcribeJobs.docs[0].params).toMatchObject({ model: 'syllable-refiner', language: 'yue-jyutping' });
+    const list = (await request(app()).get('/api/transcribe')).body;
+    expect(list.models).toEqual(['syllable-refiner', 'hindustani-lm-rl']);
+    expect(list.languages).toContain('yue-jyutping');
+    expect(list.jobs[0]).toMatchObject({ model: 'syllable-refiner', language: 'yue-jyutping' });
+
+    // a job stored before the rename is shown, and handed to a worker, under the new id
+    c.transcribeJobs.docs[0].params.model = 'student';
+    expect((await request(app()).get(`/api/transcribe/${r.body.jobId}`)).body.model).toBe('syllable-refiner');
+    const claim = await W(request(app()).post('/worker/claim')).send({ worker: 'w1', models: ['syllable-refiner'] });
+    expect(claim.body.params).toMatchObject({ model: 'syllable-refiner', language: 'yue-jyutping' });
+
+    // the other model, by its old id
+    c.transcribeJobs.docs[0].status = 'done';
+    expect((await post({ model: 'rg_world_tx' })).status).toBe(200);
+    expect(c.transcribeJobs.docs[1].params.model).toBe('hindustani-lm-rl');
   });
 
   test('a job is visible to its owner only', async () => {
@@ -173,7 +197,7 @@ describe('the worker side', () => {
     const id = await start();
     expect((await W(request(app()).post('/worker/claim')).send({ worker: 'w1', models: ['rg_world_tx'] })).status).toBe(204);
     const claim = await W(request(app()).post('/worker/claim')).send({ worker: 'w1', models: ['student'] });
-    expect(claim.body).toMatchObject({ jobId: id, recordingId: REC.toString(), params: { model: 'student', tonic: 220 } });
+    expect(claim.body).toMatchObject({ jobId: id, recordingId: REC.toString(), params: { model: 'syllable-refiner', tonic: 220 } });
     expect((await W(request(app()).post('/worker/claim')).send({ worker: 'w2', models: ['student'] })).status).toBe(204);
 
     const ev = (events: any[]) => W(request(app()).post(`/worker/job/${id}/events`)).send({ events });

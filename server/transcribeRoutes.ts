@@ -32,8 +32,27 @@ import { Collection, ObjectId } from 'mongodb';
 import { mediaPath } from './mediaConfig';
 import { canView } from '../shared/authz';
 
-export const MODELS = ['student', 'rg_world_tx'] as const;
+/**
+ * The two vocal trajectory models.
+ *  - syllable-refiner: any tradition; estimates syllables and cuts trajectories at them (distilled from the
+ *    proposer-refiner). Needs a tonic.
+ *  - hindustani-lm-rl: Hindustani only; a language-model transformer fine-tuned with RL. Estimates Sa.
+ */
+export const MODELS = ['syllable-refiner', 'hindustani-lm-rl'] as const;
 export type Model = (typeof MODELS)[number];
+export const MODEL_LABELS: Record<Model, string> = {
+  'syllable-refiner': 'Syllable proposer-refiner distilled model',
+  'hindustani-lm-rl': 'Hindustani LM-RL model',
+};
+/** Ids used before 2026-12-06; still accepted from clients and workers, stored and shown as the new ones. */
+export const OLD_MODEL_IDS: Record<string, Model> = { student: 'syllable-refiner', rg_world_tx: 'hindustani-lm-rl' };
+export const canonicalModel = (m: unknown): string => OLD_MODEL_IDS[String(m)] ?? String(m);
+
+/**
+ * Languages the syllable-refiner can write syllables in (its phoneme pack); for hin and yue-jyutping the words
+ * come from a recogniser. Without one it writes syllable starts with no text.
+ */
+export const LANGUAGES = ['hin', 'yue-jyutping', 'kmr-script_latin'] as const;
 
 /** What the worker is sent, best first: [directory and extension under audio/, content type]. */
 const AUDIO_FORMATS: [string, string][] = [['wav', 'audio/wav'], ['opus', 'audio/ogg'], ['mp3', 'audio/mpeg']];
@@ -76,7 +95,8 @@ const oid = (s: string): ObjectId | null => (ObjectId.isValid(s) ? new ObjectId(
 const publicJob = (j: any) => ({
   _id: j._id,
   status: j.status,
-  model: j.params?.model,
+  model: j.params?.model === undefined ? undefined : canonicalModel(j.params.model),
+  language: j.params?.language,
   recordingId: j.recordingId,
   createdAt: j.createdAt,
   startedAt: j.startedAt,
@@ -113,16 +133,19 @@ export function transcribeUserRoutes(
       if (!allowed(me.email)) return res.status(403).json({ error: 'Model transcription is not enabled for this account' });
 
       const b = req.body ?? {};
-      const model: Model = b.model ?? 'student';
+      const model = canonicalModel(b.model ?? 'syllable-refiner') as Model;
       if (!MODELS.includes(model)) return res.status(400).json({ error: `model must be one of ${MODELS.join(', ')}` });
+      if (b.language !== undefined && !(LANGUAGES as readonly string[]).includes(b.language)) {
+        return res.status(400).json({ error: `language must be one of ${LANGUAGES.join(', ')}` });
+      }
       if (b.voice !== undefined && b.voice !== 'M' && b.voice !== 'F') return res.status(400).json({ error: 'voice must be M or F' });
       for (const k of ['tonic', 'lam'] as const) {
         if (b[k] !== undefined && !(typeof b[k] === 'number' && isFinite(b[k]) && b[k] > 0)) {
           return res.status(400).json({ error: `${k} must be a positive number` });
         }
       }
-      if (model === 'student' && b.tonic === undefined) {
-        return res.status(400).json({ error: 'the student model needs a tonic (Hz)' });
+      if (model === 'syllable-refiner' && b.tonic === undefined) {
+        return res.status(400).json({ error: 'the syllable-refiner model needs a tonic (Hz)' });
       }
       const recId = oid(String(b.recordingId ?? ''));
       if (!recId) return res.status(400).json({ error: 'recordingId is required' });
@@ -138,6 +161,7 @@ export function transcribeUserRoutes(
 
       const params: Record<string, unknown> = { model, voice: b.voice ?? 'M', separate: b.separate !== false };
       for (const k of ['tonic', 'lam'] as const) if (b[k] !== undefined) params[k] = b[k];
+      if (b.language !== undefined) params.language = b.language;
       for (const k of ['title', 'raga'] as const) if (typeof b[k] === 'string' && b[k]) params[k] = String(b[k]).slice(0, 200);
       const result = await collections.transcribeJobs.insertOne({
         userID: me.id, recordingId: recId.toString(), params, status: 'queued', attempts: 0, events: [], createdAt: now(),
@@ -155,7 +179,7 @@ export function transcribeUserRoutes(
       const me = await actor(req);
       if (!me) return res.status(401).json({ error: 'User not authenticated' });
       const jobs = await collections.transcribeJobs.find({ userID: me.id }).sort({ createdAt: -1 }).limit(20).toArray();
-      res.json({ enabled: allowed(me.email), models: MODELS, jobs: jobs.map(publicJob) });
+      res.json({ enabled: allowed(me.email), models: MODELS, modelLabels: MODEL_LABELS, languages: LANGUAGES, jobs: jobs.map(publicJob) });
     } catch (err) {
       console.error(err);
       res.status(500).json({ error: 'Internal server error' });
@@ -221,7 +245,9 @@ export function transcribeWorkerRoutes(collections: Collections, opts: Transcrib
   router.post('/claim', async (req, res) => {
     try {
       const worker = String(req.body?.worker || '');
-      const models: string[] = Array.isArray(req.body?.models) ? req.body.models.map(String) : [];
+      // A worker names models by either id; it is offered jobs stored under either too.
+      const named: string[] = Array.isArray(req.body?.models) ? req.body.models.map(canonicalModel) : [];
+      const models = [...new Set([...named, ...Object.keys(OLD_MODEL_IDS).filter(old => named.includes(OLD_MODEL_IDS[old]))])];
       if (!worker || !models.length) return res.status(400).json({ error: 'worker and models are required' });
       const t = now();
       const stale = new Date(t.getTime() - STALE_MS);
@@ -243,7 +269,7 @@ export function transcribeWorkerRoutes(collections: Collections, opts: Transcrib
       );
       const doc: any = job && 'value' in (job as any) ? (job as any).value : job;   // driver 5 and 6 differ
       if (!doc) return res.status(204).end();
-      res.json({ jobId: doc._id, recordingId: doc.recordingId, params: doc.params });
+      res.json({ jobId: doc._id, recordingId: doc.recordingId, params: { ...doc.params, model: canonicalModel(doc.params?.model) } });
     } catch (err) {
       console.error(err);
       res.status(500).json({ error: 'Internal server error' });
@@ -312,7 +338,7 @@ export function transcribeWorkerRoutes(collections: Collections, opts: Transcrib
       insert.explicitPermissions = { edit: [], view: [], publicView: false };
       insert.dateCreated = t;
       insert.dateModified = t;
-      insert.transcribedBy = { model: job.params?.model, jobId: job._id.toString(), provenance: req.body?.provenance ?? null };
+      insert.transcribedBy = { model: canonicalModel(job.params?.model), jobId: job._id.toString(), provenance: req.body?.provenance ?? null };
       const result = await collections.transcriptions.insertOne(insert);
       await collections.users.updateOne({ _id: new ObjectId(job.userID) }, { $push: { transcriptions: result.insertedId } } as any);
       await collections.transcribeJobs.updateOne(
