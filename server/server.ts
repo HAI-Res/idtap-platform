@@ -19,6 +19,7 @@ import { $push } from 'mongo-dot-notation';
 import apiRoutes from './apiRoutes';
 import modelRoutes from './modelRoutes';
 import packRoutes from './packRoutes';
+import { transcribeUserRoutes, transcribeWorkerRoutes } from './transcribeRoutes';
 import systemRoutes, { systemChangeError } from './systemRoutes';
 import { validateSystem } from '../shared/syllables';
 import { checkWriteGuard, validClientHeader } from './writeGuard';
@@ -315,6 +316,11 @@ const runServer = async () => {
         // Bearer check (session-cookie clients read them too).
         app.use('/api/packs', packRoutes());
 
+        // Model transcription: the workers' side (shared token, not a Google
+        // sign-in), mounted ahead of the Bearer check. Off unless IDTAP_WORKER_TOKEN is set.
+        const transcribeCollections = { transcribeJobs: db.collection('transcribeJobs'), transcriptions, audioRecordings, users };
+        app.use('/worker', transcribeWorkerRoutes(transcribeCollections));
+
         // Authentication middleware for API routes
         app.use('/api', async (req, res, next) => {
           const authHeader = req.headers.authorization;
@@ -346,6 +352,7 @@ const runServer = async () => {
           locations: location 
         });
         app.use('/api', apiRouter);
+        app.use('/api', transcribeUserRoutes(transcribeCollections));
         
         // OAuth routes for Python client (no auth middleware)
         const oauthRouter = oauthRoutes({ users }, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET);
@@ -388,6 +395,15 @@ const runServer = async () => {
 	app.use(systemRoutes(transcriptions, { requireSession, requireCsrfHeader }));
 	// Model files for the desktop app, for signed-in users; off until IDTAP_MODELS_DIR names a pack.
 	app.use(modelRoutes({ requireSession }));
+	// Model transcription for the web app (cookie sign-in): the /api/transcribe routes under /session.
+	// The sign-in and CSRF checks are scoped to /session/transcribe so other /session routes are untouched.
+	{
+	  const sessionTranscribe = express.Router();
+	  sessionTranscribe.use('/transcribe', requireSession,
+	    (req, res, next) => (req.method === 'GET' ? next() : requireCsrfHeader(req, res, next)));
+	  sessionTranscribe.use(transcribeUserRoutes(transcribeCollections, undefined, 'session'));
+	  app.use('/session', sessionTranscribe);
+	}
 
 	app.post('/updateTranscription', requireSession, requireCsrfHeader, async (req, res) => {
 	  // updates a transcription
