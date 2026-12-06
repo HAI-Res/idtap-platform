@@ -4,8 +4,13 @@ import request from 'supertest';
 import { ObjectId } from 'mongodb';
 import { transcribeUserRoutes, transcribeWorkerRoutes, STALE_MS } from '../../../server/transcribeRoutes';
 
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+
+const media = vi.hoisted(() => ({ root: 'mocked-media' }));
 vi.mock('../../../server/mediaConfig', () => ({
-  mediaPath: (...segs: string[]) => ['mocked-media', ...segs].join('/'),
+  mediaPath: (...segs: string[]) => [media.root, ...segs].join('/'),
 }));
 
 // A small in-memory stand-in for the few collection calls the routes make.
@@ -133,6 +138,35 @@ describe('the worker side', () => {
     expect((await request(app()).post('/worker/claim').send({ worker: 'w1', models: ['student'] })).status).toBe(401);
     opts.workerToken = undefined;
     expect((await W(request(app()).post('/worker/claim')).send({ worker: 'w1', models: ['student'] })).status).toBe(404);
+  });
+
+  test('audio: the wav when there is one, else opus or mp3 with its own type, else 404', async () => {
+    media.root = fs.mkdtempSync(path.join(os.tmpdir(), 'idtap-media-'));
+    const put = (ext: string, body: string) => {
+      fs.mkdirSync(path.join(media.root, 'audio', ext), { recursive: true });
+      fs.writeFileSync(path.join(media.root, 'audio', ext, `${REC}.${ext}`), body);
+    };
+    try {
+      const id = await start();
+      await W(request(app()).post('/worker/claim')).send({ worker: 'w1', models: ['student'] });
+      const audio = () => W(request(app()).get(`/worker/job/${id}/audio`)).buffer(true).parse((res, cb) => {
+        const chunks: Buffer[] = []; res.on('data', (d: Buffer) => chunks.push(d)); res.on('end', () => cb(null, Buffer.concat(chunks)));
+      });
+      expect((await audio()).status).toBe(404);
+      put('mp3', 'mp3-bytes');
+      let r = await audio();
+      expect([r.status, r.headers['content-type'], r.body.toString()]).toEqual([200, 'audio/mpeg', 'mp3-bytes']);
+      put('opus', 'opus-bytes');
+      r = await audio();
+      expect([r.status, r.headers['content-type'], r.body.toString()]).toEqual([200, 'audio/ogg', 'opus-bytes']);
+      put('wav', 'wav-bytes');
+      r = await audio();
+      expect([r.status, r.body.toString()]).toEqual([200, 'wav-bytes']);
+      expect(r.headers['content-type']).toMatch(/^audio\/(x-)?wav/);
+    } finally {
+      fs.rmSync(media.root, { recursive: true, force: true });
+      media.root = 'mocked-media';
+    }
   });
 
   test('claim, events, result: the piece is private, owned by the requester and linked to the recording', async () => {

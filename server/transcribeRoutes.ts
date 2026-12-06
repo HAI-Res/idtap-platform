@@ -35,6 +35,9 @@ import { canView } from '../shared/authz';
 export const MODELS = ['student', 'rg_world_tx'] as const;
 export type Model = (typeof MODELS)[number];
 
+/** What the worker is sent, best first: [directory and extension under audio/, content type]. */
+const AUDIO_FORMATS: [string, string][] = [['wav', 'audio/wav'], ['opus', 'audio/ogg'], ['mp3', 'audio/mpeg']];
+
 /** A running job whose worker has been silent this long goes back in the queue. */
 export const STALE_MS = 10 * 60 * 1000;
 /** A job is tried this many times before it fails for good. */
@@ -251,10 +254,13 @@ export function transcribeWorkerRoutes(collections: Collections, opts: Transcrib
     try {
       const job = await held(req);
       if (!job) return res.status(404).json({ error: 'Job not held by this worker' });
-      const file = mediaPath('audio', 'wav', job.recordingId + '.wav');
-      if (!fs.existsSync(file)) return res.status(404).json({ error: 'Recording file missing' });
-      res.type('audio/wav');
-      fs.createReadStream(file).pipe(res);
+      // Older recordings have no wav on disk (opus or mp3 only); the worker decodes whatever it is sent.
+      const found = AUDIO_FORMATS
+        .map(([ext, type]) => ({ file: mediaPath('audio', ext, job.recordingId + '.' + ext), type }))
+        .find(f => fs.existsSync(f.file));
+      if (!found) return res.status(404).json({ error: 'Recording file missing' });
+      res.type(found.type);
+      fs.createReadStream(found.file).pipe(res);
     } catch (err) {
       console.error(err);
       res.status(500).json({ error: 'Internal server error' });
