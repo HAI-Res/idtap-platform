@@ -7,8 +7,17 @@
         <div class='modalRow'>
           <label for='tm-model'>Model</label>
           <select id='tm-model' v-model='model'>
-            <option value='rg_world_tx'>Trajectory model (Hindustani)</option>
-            <option value='student'>Student (any tradition)</option>
+            <option value='hindustani-lm-rl'>Hindustani LM-RL model</option>
+            <option value='syllable-refiner'>Syllable proposer-refiner distilled model</option>
+          </select>
+        </div>
+        <div class='modalRow' v-if='model === "syllable-refiner"'>
+          <label for='tm-language'>Language</label>
+          <select id='tm-language' v-model='language'>
+            <option value=''>None (syllable starts, no text)</option>
+            <option value='hin'>Hindi-Urdu</option>
+            <option value='yue-jyutping'>Cantonese (Jyutping)</option>
+            <option value='kmr-script_latin'>Kurmanji</option>
           </select>
         </div>
         <div class='modalRow'>
@@ -21,7 +30,7 @@
         <div class='modalRow'>
           <label for='tm-tonic'>Sa (Hz)</label>
           <input id='tm-tonic' type='number' min='50' max='1000' step='0.1' v-model.number='tonic'
-            :placeholder='model === "student" ? "required" : "estimated when empty"' />
+            :placeholder='model === "syllable-refiner" ? "required" : "estimated when empty"' />
         </div>
         <div class='modalRow'>
           <label for='tm-sep'>
@@ -30,8 +39,10 @@
           </label>
         </div>
         <p class='note'>
-          The result is a new private transcription in your files. The trajectory model writes Hindi vowels;
-          the student writes trajectories and syllable starts without text.
+          The result is a new private transcription in your files. Both are vocal trajectory models. The
+          Hindustani LM-RL model is for Hindustani only and writes Hindi vowels. The syllable proposer-refiner
+          distilled model takes any tradition and cuts trajectories at syllables; with a language it also writes
+          the syllables in that language's phoneme set (words for Hindi-Urdu and Cantonese).
         </p>
         <div class='modalRow'>
           <button @click='start' :disabled='starting || !canStart'>Transcribe</button>
@@ -70,7 +81,8 @@ const props = defineProps<{
 const emit = defineEmits<{ (e: 'close'): void }>();
 const router = useRouter();
 
-const model = ref<'rg_world_tx' | 'student'>('rg_world_tx');
+const model = ref<'hindustani-lm-rl' | 'syllable-refiner'>('hindustani-lm-rl');
+const language = ref<'' | 'hin' | 'yue-jyutping' | 'kmr-script_latin'>('');
 const voice = ref<'M' | 'F'>('M');
 const tonic = ref<number | undefined>(props.saEstimate || undefined);
 const accompanied = ref(true);
@@ -79,7 +91,7 @@ const error = ref('');
 const job = ref<TranscribeJob | null>(null);
 let timer: number | undefined;
 
-const canStart = computed(() => model.value !== 'student' || (!!tonic.value && tonic.value > 0));
+const canStart = computed(() => model.value !== 'syllable-refiner' || (!!tonic.value && tonic.value > 0));
 const active = computed(() => job.value?.status === 'queued' || job.value?.status === 'running');
 const progress = computed(() => {
   const last = job.value?.events?.[job.value.events.length - 1];
@@ -106,6 +118,7 @@ const start = async () => {
       title: props.recordingTitle,
     };
     if (tonic.value) params.tonic = tonic.value;
+    if (model.value === 'syllable-refiner' && language.value) params.language = language.value;
     const { jobId } = await startTranscription(params);
     await poll(jobId);
   } catch (e) {
