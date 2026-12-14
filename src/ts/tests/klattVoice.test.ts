@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Piece } from '@model';
 import { vocalTrackSpec } from '@/ts/klatt/vocalTrack';
-import { instantiateKlatt, trackRows, ROWS, type KlattExports, type TrackRows } from '@/ts/klatt/wasm';
+import { instantiateKlatt, trackRows, ROWS, HOP, HOP_5MS, type KlattExports, type TrackRows } from '@/ts/klatt/wasm';
 
 const here = path.dirname(new URL(import.meta.url).pathname);
 const fixture = (f: string) => JSON.parse(fs.readFileSync(path.join(here, 'fixtures', f), 'utf8'));
@@ -135,7 +135,7 @@ const make = () => new Processor({ processorOptions: { wasm: wasmBytes() } });
 const send = (p: Proc, data: any) => p.port.onmessage({ data });
 /** The rows, as the feed sends them: begin, then the chunks (copies: the worklet gives each buffer away). */
 const load = (p: Proc, id: number, r: TrackRows = rows, seed = 0) => {
-  send(p, { type: 'rows-begin', id, frames: r.frames, seed });
+  send(p, { type: 'rows-begin', id, frames: r.frames, seed, hop: r.hop });
   r.chunks.forEach((c, i) => send(p, { type: 'rows-chunk', id, rows: c.slice(), last: i === r.chunks.length - 1 }));
 };
 /** A whole-track singer's samples from `from` seconds at `ratio`, as float32. */
@@ -210,6 +210,47 @@ describe('klattVoice worklet', () => {
       expect(differ).toBe(0);
       expect(rms(y, 0, y.length)).toBeGreaterThan(1e-3);
     }
+  }));
+
+  it('plays rows with 5 ms frames (hop 225, the 5 ms models) at their own rate', () => at441(() => {
+    // the same rows read as 225 samples a frame: what a whole-track singer at that hop plays, sample for
+    // sample, over in 225/441 of the time; and the calls without a hop are the 441 ones
+    const p = make();
+    load(p, 1, { ...rows, hop: HOP_5MS });
+    send(p, { type: 'play', id: 1, when: 0, from: 0, ratio: 1 });
+    const y = run(p, 1);
+    const ptr = x.idtap_klatt_alloc(whole.length);
+    new Float64Array(x.memory.buffer, ptr, whole.length).set(whole);
+    const s5 = x.idtap_klatt_sing_from_rows_hop(ptr, rows.frames, 0, HOP_5MS);
+    const s10 = x.idtap_klatt_sing_from_rows_hop(ptr, rows.frames, 0, HOP);
+    x.idtap_klatt_dealloc(ptr, whole.length);
+    expect(x.idtap_klatt_sing_hop(s5)).toBe(HOP_5MS);
+    expect(x.idtap_klatt_sing_hop(s10)).toBe(HOP);
+    const o = x.idtap_klatt_alloc(y.length);
+    x.idtap_klatt_sing_render(s5, o, y.length);
+    const d5 = Float32Array.from(new Float64Array(x.memory.buffer, o, y.length));
+    x.idtap_klatt_sing_render(s10, o, y.length);
+    const d10 = Float32Array.from(new Float64Array(x.memory.buffer, o, y.length));
+    x.idtap_klatt_dealloc(o, y.length);
+    x.idtap_klatt_sing_free(s5);
+    x.idtap_klatt_sing_free(s10);
+    expect(rms(y, 0, Infinity)).toBeGreaterThan(1e-3);
+    let differ = 0;
+    for (let i = 0; i < y.length; i++) if (y[i] !== d5[i]) differ++;
+    expect(differ).toBe(0);
+    const ref = reference(0, 1, y.length);
+    differ = 0;
+    for (let i = 0; i < y.length; i++) if (ref[i] !== d10[i]) differ++;
+    expect(differ).toBe(0);
+    // the worklet stops itself a tail past the last frame: frames * 225 samples, not frames * 441
+    const q = make();
+    load(q, 2, { ...rows, hop: HOP_5MS });
+    send(q, { type: 'play', id: 2, when: 0, from: 0, ratio: 1 });
+    const end = rows.frames * HOP_5MS / 44100 + 0.1;
+    run(q, end - 0.05);
+    expect(q.playing).toBe(true);
+    run(q, 0.2, () => {}, end - 0.05);
+    expect(q.playing).toBe(false);
   }));
 
   it('acknowledges each rows message, and is silent until the last chunk is in', () => {

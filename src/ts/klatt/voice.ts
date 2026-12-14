@@ -133,7 +133,7 @@ export class VoiceFeed {
       return new Promise<void>(resolve => {
         this.stream?.resolve();
         this.stream = { id, chunks: r.chunks, next: 0, resolve };
-        this.port.postMessage({ type: 'rows-begin', id, frames: r.frames, seed });
+        this.port.postMessage({ type: 'rows-begin', id, frames: r.frames, seed, hop: r.hop });
       });
     });
     // a failure is not kept: the same track asked for again is computed again

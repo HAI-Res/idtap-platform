@@ -14,6 +14,11 @@ export interface KlattExports {
   idtap_klatt_sing_new(json: number, len: number): number;
   idtap_klatt_sing_from_rows(rows: number, frames: number, seed: number): number;
   idtap_klatt_sing_with_frames(frames: number, seed: number): number;
+  /** The `_hop` calls take rows with `hop` samples a frame (HOP_5MS for the 5 ms models) instead of 441. */
+  idtap_klatt_render_rows_hop(ctrl: number, frames: number, n: number, seed: number, hop: number, out: number): number;
+  idtap_klatt_sing_from_rows_hop(rows: number, frames: number, seed: number, hop: number): number;
+  idtap_klatt_sing_with_frames_hop(frames: number, seed: number, hop: number): number;
+  idtap_klatt_sing_hop(s: number): number;
   idtap_klatt_sing_append(s: number, frames: number, n: number): bigint;
   idtap_klatt_sing_copy_frames(s: number, first: number, n: number, out: number): bigint;
   idtap_klatt_sing_free(s: number): void;
@@ -25,11 +30,14 @@ export interface KlattExports {
 }
 
 export const ROWS = 70;
+/** Samples per frame of rows: 10 ms from the front end, 5.1 ms (196 frames a second) from the 5 ms models. */
+export const HOP = 441;
+export const HOP_5MS = 225;
 /** Frames per chunk of rows handed to the audio thread: 1.1 MB, a fraction of a render quantum to copy. */
 export const CHUNK_FRAMES = 2048;
 
-/** A track's rows, frame-major (70 doubles per 10 ms frame), in chunks of at most CHUNK_FRAMES frames. */
-export interface TrackRows { frames: number; chunks: Float64Array[] }
+/** A track's rows, frame-major (70 doubles per frame), in chunks of at most CHUNK_FRAMES frames. */
+export interface TrackRows { frames: number; chunks: Float64Array[]; /** samples per frame; HOP when absent */ hop?: number }
 
 export async function instantiateKlatt(bytes: ArrayBuffer): Promise<KlattExports> {
   const { instance } = await WebAssembly.instantiate(bytes, {});
