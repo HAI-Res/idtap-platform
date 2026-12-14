@@ -7,7 +7,9 @@
 // quantum; each message is acknowledged and the sender waits for that before sending the next.
 //
 // port messages in:
-//   { type: 'rows-begin', id, frames, seed }  new rows follow; the voice is silent until they are all here
+//   { type: 'rows-begin', id, frames, seed, hop? }  new rows follow; the voice is silent until they are all here.
+//                                             hop: samples per frame (441, 10 ms, unless given: the 5 ms
+//                                             models' rows have 225)
 //   { type: 'rows-chunk', id, rows: Float64Array (frame-major, 70 per frame), last }
 //   { type: 'play', id, when, from, ratio }   start at context time `when` from `from` seconds of the track,
 //                                             once the rows named `id` are here (late rows start in sync)
@@ -19,7 +21,7 @@
 
 const VOICE_SR = 44100;
 const ROWS = 70;
-const FRAME_RATE = 100;
+const HOP = 441;     // samples per frame of rows, unless rows-begin names another (225: the 5 ms models)
 const CHUNK = 256;
 const FADE_S = 0.01;
 const SCRATCH_FRAMES = 2048;
@@ -32,6 +34,7 @@ class KlattVoiceProcessor extends AudioWorkletProcessor {
     this.module = wasm instanceof WebAssembly.Module ? wasm : new WebAssembly.Module(wasm);
     this.instantiate();
     this.frames = 0;
+    this.hop = HOP;
     this.id = null;          // the rows the singer holds, once complete
     this.loading = null;     // the rows being received
     this.play = null;        // pending { id, when, from }
@@ -67,7 +70,10 @@ class KlattVoiceProcessor extends AudioWorkletProcessor {
       if (this.singer) x.idtap_klatt_sing_free(this.singer);
       this.frames = m.frames;
       this.room = Math.max(this.room, m.frames);
-      this.singer = x.idtap_klatt_sing_with_frames(m.frames, m.seed >>> 0);
+      this.hop = m.hop > 0 ? m.hop : HOP;
+      this.singer = this.hop === HOP
+        ? x.idtap_klatt_sing_with_frames(m.frames, m.seed >>> 0)
+        : x.idtap_klatt_sing_with_frames_hop(m.frames, m.seed >>> 0, this.hop);
       this.loading = this.singer ? m.id : null;
       this.port.postMessage({ type: 'rows-ack', id: m.id, left: this.singer ? m.frames : -1 });
     } else if (m.type === 'rows-chunk') {
@@ -119,7 +125,7 @@ class KlattVoiceProcessor extends AudioWorkletProcessor {
     x.idtap_klatt_sing_set_rate(this.singer, 1, this.ratio);
     x.idtap_klatt_sing_seek(this.singer, from);
     // the singer plays one musical second a second (speed 1), so the end is a fixed count of samples away
-    this.left = (this.frames / FRAME_RATE + TAIL_S - from) * VOICE_SR;
+    this.left = this.frames * this.hop + (TAIL_S - from) * VOICE_SR;
     this.ci = CHUNK;
     this.frac = 0;
     this.prev = 0;
