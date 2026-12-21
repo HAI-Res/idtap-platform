@@ -92,6 +92,8 @@ export interface TranscribeOptions {
 export function optionsFromEnv(env: NodeJS.ProcessEnv = process.env): TranscribeOptions {
   return {
     workerToken: env.IDTAP_WORKER_TOKEN || undefined,
+    slurmToken: env.IDTAP_SLURM_TOKEN || undefined,
+    batchUsers: (env.IDTAP_BATCH_USERS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
     allowedUsers: (env.IDTAP_TRANSCRIBE_USERS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
     maxAudioSeconds: Number(env.IDTAP_TRANSCRIBE_MAX_SECONDS) || 30 * 60,
   };

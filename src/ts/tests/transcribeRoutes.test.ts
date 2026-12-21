@@ -2,7 +2,7 @@ import { describe, test, expect, vi, beforeEach } from 'vitest';
 import express from 'express';
 import request from 'supertest';
 import { ObjectId } from 'mongodb';
-import { transcribeUserRoutes, transcribeWorkerRoutes, STALE_MS } from '../../../server/transcribeRoutes';
+import { optionsFromEnv, transcribeUserRoutes, transcribeWorkerRoutes, STALE_MS } from '../../../server/transcribeRoutes';
 
 import fs from 'fs';
 import os from 'os';
@@ -324,4 +324,16 @@ describe('Slurm corpus queue', () => {
       edit: [OTHER.toString()], view: [], publicView: false } });
     await gpu(request(app()).post(result)).send({ piece: { phraseGrid: [] } }).expect(409);
   });
+});
+
+test('site environment enables only the explicit batch account and its dedicated worker token', async () => {
+  const env = { IDTAP_WORKER_TOKEN: TOKEN, IDTAP_TRANSCRIBE_USERS: '*' };
+  const data = { items: [{ recordingId: REC.toString(), tonic: 220, language: 'yue-jyutping' }] };
+  opts = optionsFromEnv(env);
+  await request(app()).post('/api/transcribe/batch').send(data).expect(403);
+  opts = optionsFromEnv({ ...env, IDTAP_BATCH_USERS: ' Owner@X.edu, ', IDTAP_SLURM_TOKEN: 'slurm' });
+  await request(app('other-sub')).post('/api/transcribe/batch').send(data).expect(403);
+  await request(app()).post('/api/transcribe/batch').send(data).expect(200);
+  await request(app()).get('/worker/demand').set('Authorization', 'Bearer slurm').expect(200, { queued: 1, running: 0 });
+  await request(app()).get('/api/transcribe/workers').expect(200);
 });
