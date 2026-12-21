@@ -257,6 +257,17 @@ describe('apiRoutes POST /uploadAudio permissions', () => {
     expect(captured.recording.explicitPermissions.publicView).toBe(false);
   });
 
+  test('the same six editors are retained on a private corpus event, slot and recording', async () => {
+    const captured: any = {};
+    const acl = { publicView: false, edit: Array.from({ length: 6 }, (_, i) => String(i).padStart(24, '0')), view: [] };
+    await request(uploadApp(captured)).post('/uploadAudio').send({
+      metadata: JSON.stringify({ title: 'Corpus · test', permissions: acl }),
+    }).expect(200);
+    expect(captured.event.explicitPermissions).toEqual(acl);
+    expect(captured.aeUpdate.$set['recordings.0.explicitPermissions']).toEqual(acl);
+    expect(captured.recording.explicitPermissions).toEqual(acl);
+  });
+
   test('omitted permissions default to private (matching visibility)', async () => {
     const captured: any = {};
     const res = await request(uploadApp(captured)).post('/uploadAudio').send({

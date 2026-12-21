@@ -786,16 +786,13 @@ export default function apiRoutes(collections: Collections) {
       if (suffix === '.opus') {
         const newFilename = newId.toString() + '.wav';
         const spawnArgs = ['-i', uploadPath, mediaPath('uploads', newFilename)];
-        const convertProcess = spawn('ffmpeg', spawnArgs);
-        
-        convertProcess.stderr.on('data', data => {
-          console.error(`ffmpeg stderr: ${data}`);
+        // process_audio.py must never read the WAV before ffmpeg closes it.
+        await new Promise<void>((resolve, reject) => {
+          const convert = spawn('ffmpeg', ['-nostdin', '-v', 'error', ...spawnArgs]);
+          convert.stderr.on('data', data => console.error(`ffmpeg stderr: ${data}`));
+          convert.once('error', reject);
+          convert.once('close', code => code === 0 ? resolve() : reject(new Error('Opus conversion failed')));
         });
-        
-        convertProcess.on('close', () => {
-          console.log('opus conversion finished');
-        });
-        
         filename = newFilename;
       }
 
