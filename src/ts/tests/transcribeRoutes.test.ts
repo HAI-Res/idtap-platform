@@ -15,8 +15,11 @@ vi.mock('../../../server/mediaConfig', () => ({
 
 // A small in-memory stand-in for the few collection calls the routes make.
 const match = (doc: any, q: any): boolean => Object.entries(q).every(([k, v]: [string, any]) => {
+  if (k === '$or') return v.some((query: any) => match(doc, query));
   const got = k.split('.').reduce((o, p) => (o == null ? o : o[p]), doc);
   if (v && typeof v === 'object' && !(v instanceof ObjectId) && !(v instanceof Date)) {
+    if ('$exists' in v) return v.$exists === (got !== undefined);
+    if ('$ne' in v) return got !== v.$ne;
     if ('$in' in v) return v.$in.some((x: any) => String(x) === String(got));
     if ('$lt' in v) return got !== undefined && got < v.$lt;
     if ('$gte' in v) return got !== undefined && got >= v.$gte;
@@ -25,6 +28,7 @@ const match = (doc: any, q: any): boolean => Object.entries(q).every(([k, v]: [s
 });
 const apply = (doc: any, u: any) => {
   Object.assign(doc, u.$set ?? {});
+  for (const [k, x] of Object.entries(u.$addToSet ?? {})) if (!(doc[k] ??= []).includes(x)) doc[k].push(x);
   for (const k of Object.keys(u.$unset ?? {})) delete doc[k];
   for (const [k, n] of Object.entries(u.$inc ?? {})) doc[k] = (doc[k] ?? 0) + (n as number);
   for (const [k, x] of Object.entries(u.$push ?? {})) (doc[k] ??= []).push(x);
@@ -32,9 +36,10 @@ const apply = (doc: any, u: any) => {
 const coll = (docs: any[] = []) => ({
   docs,
   findOne: async (q: any) => docs.find(d => match(d, q)) ?? null,
-  insertOne: async (d: any) => { d._id = new ObjectId(); docs.push(d); return { insertedId: d._id }; },
+  insertMany: async (ds: any[]) => { docs.push(...ds); },
+  insertOne: async (d: any) => { d._id ??= new ObjectId(); docs.push(d); return { insertedId: d._id }; },
   countDocuments: async (q: any) => docs.filter(d => match(d, q)).length,
-  updateOne: async (q: any, u: any) => { const d = docs.find(x => match(x, q)); if (d) apply(d, u); return { matchedCount: d ? 1 : 0 }; },
+  updateOne: async (q: any, u: any, opts?: any) => { let d = docs.find(x => match(x, q)); if (!d && opts?.upsert) { d = { ...q, ...u.$setOnInsert }; docs.push(d); } if (d) apply(d, u); return { matchedCount: d ? 1 : 0 }; },
   updateMany: async (q: any, u: any) => { const m = docs.filter(x => match(x, q)); m.forEach(d => apply(d, u)); return { matchedCount: m.length }; },
   findOneAndUpdate: async (q: any, u: any) => {
     const d = docs.filter(x => match(x, q)).sort((a, b) => a.createdAt - b.createdAt)[0];
@@ -61,6 +66,7 @@ beforeEach(() => {
   clock = new Date('2026-11-20T12:00:00Z');
   c = {
     transcribeJobs: coll(),
+    transcribeWorkers: coll(),
     transcriptions: coll(),
     audioRecordings: coll([{ _id: REC, userID: OWNER.toString(), explicitPermissions: { edit: [], view: [], publicView: false } }]),
     users: coll([
@@ -245,5 +251,77 @@ describe('the worker side', () => {
     await W(request(app()).post('/worker/claim')).send({ worker: 'w1', models: ['student'] });
     await W(request(app()).post(`/worker/job/${id}/result`)).send({ error: { code: 'audio', message: 'no singing found' } });
     expect((await request(app()).get(`/api/transcribe/${id}`)).body).toMatchObject({ status: 'failed', error: { code: 'audio' } });
+  });
+});
+
+describe('Slurm corpus queue', () => {
+  const row = { recordingId: REC.toString(), tonic: 220, language: 'yue-jyutping' };
+  const submit = (items = [row]) => request(app()).post('/api/transcribe/batch').send({ items, inheritPermissions: true });
+  const gpu = (r: request.Test) => r.set('Authorization', 'Bearer cluster').set('X-IDTAP-Worker', 'g1');
+  const claim = () => gpu(request(app()).post('/worker/claim')).send({ worker: 'g1', models: ['student'] });
+  const demand = () => gpu(request(app()).get('/worker/demand'));
+  beforeEach(() => { opts.slurmToken = 'cluster'; opts.batchUsers = ['owner@x.edu']; });
+
+  test('requires separate credentials and an operator grant, rejects a bad row before queueing anything', async () => {
+    opts.slurmToken = TOKEN;
+    await submit().expect(403);
+    opts.slurmToken = 'cluster';
+    opts.batchUsers = [];
+    await submit().expect(403);
+    opts.batchUsers = ['owner@x.edu'];
+    await submit([row, row]).expect(400);
+    await submit(Array(129).fill(row)).expect(400);
+    await submit([row, { ...row, recordingId: OTHER.toString() }]).expect(404);
+    expect(c.transcribeJobs.docs).toHaveLength(0);
+    await W(request(app()).get('/worker/demand')).expect(403);
+  });
+
+  test('112 recordings use one submission, independent claims, status and cancellation', async () => {
+    const rows = Array.from({ length: 112 }, () => {
+      const _id = new ObjectId();
+      c.audioRecordings.docs.push({ _id, userID: OWNER.toString() });
+      return { ...row, recordingId: _id.toString() };
+    });
+    const { batchId, jobIds } = (await submit(rows).expect(200)).body;
+    expect(jobIds).toHaveLength(112);
+    await submit().expect(409);
+    await demand().expect(200, { queued: 112, running: 0 });
+    await W(request(app()).post('/worker/claim')).send({ worker: 'w1', models: ['student'] }).expect(204);
+    const ids = await Promise.all([claim(), claim()]);
+    expect(ids[0].body.jobId).not.toBe(ids[1].body.jobId);
+    await demand().expect(200, { queued: 110, running: 2 });
+    const path = '/api/transcribe/batch/' + batchId;
+    await request(app('other-sub')).post(path + '/cancel').expect(404);
+    expect((await request(app()).get(path)).body.jobs).toHaveLength(112);
+    await request(app()).post(path + '/cancel').expect(200);
+    await demand().expect(200, { queued: 0, running: 0 });
+    await gpu(request(app()).post('/worker/job/' + ids[0].body.jobId + '/result')).send({ piece: { phraseGrid: [] } }).expect(409);
+    const workers = (await request(app()).get('/api/transcribe/workers')).body.workers;
+    expect(workers.map((w: any) => w.name)).toEqual(['w1', 'g1']);
+    await request(app('other-sub')).get('/api/transcribe/workers').expect(403);
+  });
+
+  test('a lost GPU returns its lease even if demand polling is the only traffic', async () => {
+    await submit();
+    const id = (await claim()).body.jobId;
+    clock = new Date(+clock + STALE_MS - 1);
+    await gpu(request(app()).post('/worker/job/' + id + '/events')).send({ events: [] }).expect(200);
+    clock = new Date(+clock + 10);
+    await demand().expect(200, { queued: 0, running: 1 });
+    clock = new Date(+clock + STALE_MS);
+    await demand().expect(200, { queued: 1, running: 0 });
+    expect((await claim()).body.jobId).toEqual(id);
+  });
+
+  test('copies current named permissions, never public access or worker-supplied sharing', async () => {
+    await submit();
+    const id = (await claim()).body.jobId;
+    c.audioRecordings.docs[0].explicitPermissions = { edit: [OTHER.toString()], view: [], publicView: true };
+    const result = '/worker/job/' + id + '/result';
+    await W(request(app()).post(result)).set('X-IDTAP-Worker', 'g1').send({ piece: { phraseGrid: [] } }).expect(409);
+    await gpu(request(app()).post(result)).send({ piece: { phraseGrid: [], permissions: 'Public' } }).expect(200);
+    expect(c.transcriptions.docs[0]).toMatchObject({ permissions: 'Private', explicitPermissions: {
+      edit: [OTHER.toString()], view: [], publicView: false } });
+    await gpu(request(app()).post(result)).send({ piece: { phraseGrid: [] } }).expect(409);
   });
 });

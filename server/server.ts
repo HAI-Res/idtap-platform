@@ -318,7 +318,7 @@ const runServer = async () => {
 
         // Model transcription: the workers' side (shared token, not a Google
         // sign-in), mounted ahead of the Bearer check. Off unless IDTAP_WORKER_TOKEN is set.
-        const transcribeCollections = { transcribeJobs: db.collection('transcribeJobs'), transcriptions, audioRecordings, users };
+        const transcribeCollections = { transcribeJobs: db.collection('transcribeJobs'), transcribeWorkers: db.collection('transcribeWorkers'), transcriptions, audioRecordings, users };
         app.use('/worker', transcribeWorkerRoutes(transcribeCollections));
 
         // Authentication middleware for API routes

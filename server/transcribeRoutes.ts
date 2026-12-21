@@ -13,9 +13,14 @@
  *      GET  /api/transcribe          the caller's recent jobs
  *      GET  /api/transcribe/:id      status, events and the piece id when done
  *      POST /api/transcribe/:id/cancel
- *    and the same four under /session for the web app's cookie sign-in.
+ *      POST /api/transcribe/batch   operator-enabled Slurm corpus
+ *      GET  /api/transcribe/batch/:batchId
+ *      POST /api/transcribe/batch/:batchId/cancel
+ *      GET  /api/transcribe/workers (operator status)
+ *    and the same routes under /session for the web app's cookie sign-in.
  *  - worker routes, mounted at /worker with a shared token
  *    (IDTAP_WORKER_TOKEN; with it unset the whole feature is off):
+ *      GET  /worker/demand (Slurm token only)
  *      POST /worker/claim
  *      GET  /worker/job/:id/audio
  *      POST /worker/job/:id/events
@@ -30,7 +35,7 @@ import crypto from 'crypto';
 import { Collection, ObjectId } from 'mongodb';
 
 import { mediaPath } from './mediaConfig';
-import { canView } from '../shared/authz';
+import { canView, isOwner, type Permissioned } from '../shared/authz';
 
 /**
  * The two vocal trajectory models.
@@ -66,6 +71,7 @@ const MAX_EVENTS = 200;
 
 interface Collections {
   transcribeJobs: Collection;
+  transcribeWorkers?: Collection;
   transcriptions: Collection;
   audioRecordings: Collection;
   users: Collection;
@@ -74,6 +80,8 @@ interface Collections {
 export interface TranscribeOptions {
   /** Shared secret of the workers; undefined turns the feature off. */
   workerToken?: string;
+  slurmToken?: string;
+  batchUsers?: string[];
   /** Emails allowed to start jobs, or ['*']. */
   allowedUsers?: string[];
   /** Longest recording accepted, seconds (from the recording's own duration when stored). */
@@ -95,6 +103,7 @@ const oid = (s: string): ObjectId | null => (ObjectId.isValid(s) ? new ObjectId(
 const publicJob = (j: any) => ({
   _id: j._id,
   status: j.status,
+  batchId: j.batchId,
   model: j.params?.model === undefined ? undefined : canonicalModel(j.params.model),
   language: j.params?.language,
   recordingId: j.recordingId,
@@ -126,48 +135,117 @@ export function transcribeUserRoutes(
   const allowed = (email: string) =>
     !!opts.workerToken && !!opts.allowedUsers?.length && (opts.allowedUsers.includes('*') || opts.allowedUsers.includes(email));
 
-  router.post('/transcribe', async (req, res) => {
+  const batchAllowed = (email: string) => allowed(email) && opts.slurmToken &&
+    opts.slurmToken !== opts.workerToken && opts.batchUsers?.includes(email);
+  const activeStates = ['queued', 'running'];
+  const submit = (batch: boolean): express.RequestHandler => async (req, res) => {
+    let lock: { _id: ObjectId; transcriptionLock: Date } | undefined;
     try {
       const me = await actor(req);
       if (!me) return res.status(401).json({ error: 'User not authenticated' });
-      if (!allowed(me.email)) return res.status(403).json({ error: 'Model transcription is not enabled for this account' });
-
-      const b = req.body ?? {};
-      const model = canonicalModel(b.model ?? 'syllable-refiner') as Model;
-      if (!MODELS.includes(model)) return res.status(400).json({ error: `model must be one of ${MODELS.join(', ')}` });
-      if (b.language !== undefined && !(LANGUAGES as readonly string[]).includes(b.language)) {
-        return res.status(400).json({ error: `language must be one of ${LANGUAGES.join(', ')}` });
+      if (!allowed(me.email) || (batch && !batchAllowed(me.email))) {
+        return res.status(403).json({ error: 'Model transcription is not enabled for this account' });
       }
-      if (b.voice !== undefined && b.voice !== 'M' && b.voice !== 'F') return res.status(400).json({ error: 'voice must be M or F' });
-      for (const k of ['tonic', 'lam'] as const) {
-        if (b[k] !== undefined && !(typeof b[k] === 'number' && isFinite(b[k]) && b[k] > 0)) {
-          return res.status(400).json({ error: `${k} must be a positive number` });
+      const rows = batch ? req.body?.items : [req.body ?? {}];
+      if (!Array.isArray(rows) || !rows.length || rows.length > 128) {
+        return res.status(400).json({ error: 'Supply 1 to 128 items' });
+      }
+      const batchId = batch ? new ObjectId().toString() : undefined;
+      const inherit = req.body?.inheritPermissions === true;
+      const seen = new Set<string>();
+      const docs = [];
+      for (const b of rows) {
+        if (!b || typeof b !== 'object') return res.status(400).json({ error: 'Invalid item' });
+        const model = canonicalModel(b.model ?? 'syllable-refiner') as Model;
+        if (!MODELS.includes(model)) return res.status(400).json({ error: `model must be one of ${MODELS.join(', ')}` });
+        if (b.language !== undefined && !(LANGUAGES as readonly string[]).includes(b.language)) {
+          return res.status(400).json({ error: `language must be one of ${LANGUAGES.join(', ')}` });
         }
+        if (b.voice !== undefined && b.voice !== 'M' && b.voice !== 'F') return res.status(400).json({ error: 'voice must be M or F' });
+        for (const k of ['tonic', 'lam'] as const) {
+          if (b[k] !== undefined && !(typeof b[k] === 'number' && isFinite(b[k]) && b[k] > 0)) {
+            return res.status(400).json({ error: `${k} must be a positive number` });
+          }
+        }
+        if (model === 'syllable-refiner' && b.tonic === undefined) {
+          return res.status(400).json({ error: 'the syllable-refiner model needs a tonic (Hz)' });
+        }
+        const recId = oid(String(b.recordingId ?? ''));
+        if (!recId) return res.status(400).json({ error: 'recordingId is required' });
+        const recording = await collections.audioRecordings.findOne({ _id: recId });
+        if (!recording) return res.status(404).json({ error: 'Recording not found' });
+        if (!canView(recording as Permissioned, me.id)) return res.status(403).json({ error: 'forbidden' });
+        if (opts.maxAudioSeconds && typeof recording.duration === 'number' && recording.duration > opts.maxAudioSeconds) {
+          return res.status(413).json({ error: `Recording is longer than ${Math.round(opts.maxAudioSeconds / 60)} minutes` });
+        }
+        if (batch && b.language === 'kmr-script_latin') return res.status(400).json({ error: 'Kurmanji is not installed on Slurm' });
+        if (batch && model !== 'syllable-refiner') return res.status(400).json({ error: 'Slurm supports syllable-refiner only' });
+        if (inherit && !isOwner(recording as Permissioned, me.id)) return res.status(403).json({ error: 'Only the owner can copy sharing lists' });
+        if (seen.has(recId.toString())) return res.status(400).json({ error: 'Duplicate recording' });
+        seen.add(recId.toString());
+        const params: Record<string, unknown> = { model, voice: b.voice ?? 'M', separate: b.separate !== false };
+        for (const k of ['tonic', 'lam'] as const) if (b[k] !== undefined) params[k] = b[k];
+        if (b.language !== undefined) params.language = b.language;
+        for (const k of ['title', 'raga'] as const) if (typeof b[k] === 'string' && b[k]) params[k] = String(b[k]).slice(0, 200);
+        docs.push({ _id: new ObjectId(), userID: me.id, recordingId: recId.toString(), params,
+          status: batch ? 'staging' : 'queued', attempts: 0, events: [], createdAt: now(),
+          ...(batch ? { batchId, pool: 'slurm' } : {}), inherit });
       }
-      if (model === 'syllable-refiner' && b.tonic === undefined) {
-        return res.status(400).json({ error: 'the syllable-refiner model needs a tonic (Hz)' });
-      }
-      const recId = oid(String(b.recordingId ?? ''));
-      if (!recId) return res.status(400).json({ error: 'recordingId is required' });
-      const recording = await collections.audioRecordings.findOne({ _id: recId });
-      if (!recording) return res.status(404).json({ error: 'Recording not found' });
-      if (!canView(recording, me.id)) return res.status(403).json({ error: 'forbidden' });
-      if (opts.maxAudioSeconds && typeof recording.duration === 'number' && recording.duration > opts.maxAudioSeconds) {
-        return res.status(413).json({ error: `Recording is longer than ${Math.round(opts.maxAudioSeconds / 60)} minutes` });
-      }
-
-      const active = await collections.transcribeJobs.findOne({ userID: me.id, status: { $in: ['queued', 'running'] } });
+      // Serialize submissions across API replicas. A crashed request releases its lease after a minute.
+      const t = now();
+      const lease = { _id: new ObjectId(me.id), transcriptionLock: new Date(t.getTime() + 60_000) };
+      const acquired = await collections.users.updateOne(
+        { _id: lease._id, $or: [{ transcriptionLock: { $exists: false } }, { transcriptionLock: { $lt: t } }] },
+        { $set: { transcriptionLock: lease.transcriptionLock } },
+      );
+      if (!acquired.matchedCount) return res.status(409).json({ error: 'Another submission is in progress' });
+      lock = lease;
+      const active = await collections.transcribeJobs.findOne({ userID: me.id, status: { $in: activeStates } });
       if (active) return res.status(409).json({ error: 'You already have a transcription running', jobId: active._id });
-
-      const params: Record<string, unknown> = { model, voice: b.voice ?? 'M', separate: b.separate !== false };
-      for (const k of ['tonic', 'lam'] as const) if (b[k] !== undefined) params[k] = b[k];
-      if (b.language !== undefined) params.language = b.language;
-      for (const k of ['title', 'raga'] as const) if (typeof b[k] === 'string' && b[k]) params[k] = String(b[k]).slice(0, 200);
-      const result = await collections.transcribeJobs.insertOne({
-        userID: me.id, recordingId: recId.toString(), params, status: 'queued', attempts: 0, events: [], createdAt: now(),
-      });
-      const ahead = await collections.transcribeJobs.countDocuments({ status: 'queued', _id: { $lt: result.insertedId } });
+      if (batch) {
+        // Partial inserts cannot be claimed. Publish only after every recording passed validation.
+        await collections.transcribeJobs.insertMany(docs);
+        await collections.transcribeJobs.updateMany({ batchId, status: 'staging' }, { $set: { status: 'queued' } });
+        return res.json({ batchId, jobIds: docs.map(d => d._id) });
+      }
+      const result = await collections.transcribeJobs.insertOne(docs[0]);
+      const ahead = await collections.transcribeJobs.countDocuments({ status: 'queued', pool: { $ne: 'slurm' }, _id: { $lt: result.insertedId } });
       res.json({ jobId: result.insertedId, queuedAhead: ahead });
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ error: 'Internal server error' });
+    } finally {
+      if (lock) await collections.users.updateOne(lock, { $unset: { transcriptionLock: '' } }).catch(console.error);
+    }
+  };
+  router.post('/transcribe', submit(false));
+  router.post('/transcribe/batch', submit(true));
+
+  const batchStatus: express.RequestHandler = async (req, res) => {
+    try {
+      const me = await actor(req);
+      if (!me) return res.status(401).json({ error: 'User not authenticated' });
+      const q = { userID: me.id, batchId: req.params.batchId, pool: 'slurm' };
+      if (req.method === 'POST') {
+        await collections.transcribeJobs.updateMany({ ...q, saving: { $ne: true }, status: { $in: activeStates } },
+          { $set: { status: 'cancelled', finishedAt: now() } });
+      }
+      const jobs = await collections.transcribeJobs.find(q).sort({ _id: 1 }).limit(128).toArray();
+      if (!jobs.length) return res.status(404).json({ error: 'Batch not found' });
+      res.json({ batchId: q.batchId, jobs: jobs.map(publicJob) });
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  };
+  router.get('/transcribe/batch/:batchId', batchStatus);
+  router.post('/transcribe/batch/:batchId/cancel', batchStatus);
+  router.get('/transcribe/workers', async (req, res) => {
+    try {
+      const me = await actor(req);
+      if (!me || !opts.batchUsers?.includes(me.email)) return res.sendStatus(403);
+      const workers = await collections.transcribeWorkers?.find({}).sort({ seenAt: -1 }).limit(32).toArray();
+      res.json({ now: now(), workers: workers?.map(({ name, pool, seenAt }) => ({ name, pool, seenAt })) || [] });
     } catch (err) {
       console.error(err);
       res.status(500).json({ error: 'Internal server error' });
@@ -208,7 +286,7 @@ export function transcribeUserRoutes(
       if (!me) return res.status(401).json({ error: 'User not authenticated' });
       if (!id) return res.status(400).json({ error: 'bad job id' });
       const r = await collections.transcribeJobs.updateOne(
-        { _id: id, userID: me.id, status: { $in: ['queued', 'running'] } },
+        { _id: id, userID: me.id, saving: { $ne: true }, status: { $in: ['queued', 'running'] } },
         { $set: { status: 'cancelled', finishedAt: now() } },
       );
       if (!r.matchedCount) return res.status(404).json({ error: 'No running job with that id' });
@@ -229,17 +307,51 @@ export function transcribeWorkerRoutes(collections: Collections, opts: Transcrib
   router.use((req, res, next) => {
     if (!opts.workerToken) return res.status(404).end();
     const got = Buffer.from((req.headers.authorization || '').replace(/^Bearer /, ''));
-    const want = Buffer.from(opts.workerToken);
-    if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return res.status(401).json({ error: 'bad worker token' });
+    const matches = (secret?: string) => {
+      if (!secret) return false;
+      const want = Buffer.from(secret);
+      return got.length === want.length && crypto.timingSafeEqual(got, want);
+    };
+    if (matches(opts.workerToken)) res.locals.scope = { pool: { $ne: 'slurm' } };
+    else if (matches(opts.slurmToken)) res.locals.scope = { pool: 'slurm' };
+    else return res.status(401).json({ error: 'bad worker token' });
     next();
+  });
+
+  const recover = async (t: Date, scope: { pool: unknown }) => {
+    const stale = new Date(t.getTime() - STALE_MS);
+    // a worker that went quiet: requeue its job, or fail it after the last attempt
+    await collections.transcribeJobs.updateMany(
+      { ...scope, status: 'running', heartbeatAt: { $lt: stale }, attempts: { $gte: (scope.pool === 'slurm' ? 6 : MAX_ATTEMPTS) } },
+      { $set: { status: 'failed', finishedAt: t, error: { code: 'worker', message: 'The worker stopped responding' } } },
+    );
+    await collections.transcribeJobs.updateMany(
+      { ...scope, status: 'running', heartbeatAt: { $lt: stale } },
+      { $set: { status: 'queued' }, $unset: { worker: '', saving: '' } },
+    );
+  };
+
+  // Reap expired leases even after the last GPU was preempted. Return no recording metadata.
+  router.get('/demand', async (_req, res) => {
+    try {
+      const scope = res.locals.scope;
+      if (scope.pool !== 'slurm') return res.sendStatus(403);
+      await recover(now(), scope);
+      const queued = await collections.transcribeJobs.countDocuments({ ...scope, status: 'queued' });
+      const running = await collections.transcribeJobs.countDocuments({ ...scope, status: 'running' });
+      res.json({ queued, running });
+    } catch (err) {
+      console.error(err);
+      res.sendStatus(500);
+    }
   });
 
   /** The job, if this worker holds it and it is still running. */
   const held = async (req: express.Request) => {
     const id = oid(req.params.id);
     const worker = String(req.headers['x-idtap-worker'] || '');
-    if (!id || !worker) return null;
-    return collections.transcribeJobs.findOne({ _id: id, status: 'running', worker });
+    if (!id || !worker || !req.res?.locals.scope) return null;
+    return collections.transcribeJobs.findOne({ ...req.res.locals.scope, _id: id, status: 'running', worker });
   };
 
   router.post('/claim', async (req, res) => {
@@ -250,17 +362,11 @@ export function transcribeWorkerRoutes(collections: Collections, opts: Transcrib
       const models = [...new Set([...named, ...Object.keys(OLD_MODEL_IDS).filter(old => named.includes(OLD_MODEL_IDS[old]))])];
       if (!worker || !models.length) return res.status(400).json({ error: 'worker and models are required' });
       const t = now();
-      const stale = new Date(t.getTime() - STALE_MS);
-      // a worker that went quiet: requeue its job, or fail it after the last attempt
-      await collections.transcribeJobs.updateMany(
-        { status: 'running', heartbeatAt: { $lt: stale }, attempts: { $gte: MAX_ATTEMPTS } },
-        { $set: { status: 'failed', finishedAt: t, error: { code: 'worker', message: 'The worker stopped responding' } } },
-      );
-      await collections.transcribeJobs.updateMany(
-        { status: 'running', heartbeatAt: { $lt: stale } },
-        { $set: { status: 'queued' }, $unset: { worker: '' } },
-      );
-      const filter: Record<string, unknown> = { status: 'queued', 'params.model': { $in: models } };
+      const scope = res.locals.scope;
+      await recover(t, scope);
+      await collections.transcribeWorkers?.updateOne({ name: worker, pool: scope.pool === 'slurm' ? 'slurm' : 'site' },
+        { $set: { seenAt: t } }, { upsert: true });
+      const filter: Record<string, unknown> = { ...scope, status: 'queued', 'params.model': { $in: models } };
       if (req.body?.canSeparate === false) filter['params.separate'] = false;
       const job = await collections.transcribeJobs.findOneAndUpdate(
         filter,
@@ -298,7 +404,12 @@ export function transcribeWorkerRoutes(collections: Collections, opts: Transcrib
       const job = await held(req);
       // 409 tells the worker to stop: the job was cancelled or taken back
       if (!job) return res.status(409).json({ error: 'Job not held by this worker' });
+      const holder = { _id: job._id, status: 'running', worker: job.worker };
       const incoming: any[] = Array.isArray(req.body?.events) ? req.body.events.slice(-MAX_EVENTS) : [];
+      if (!incoming.length) {
+        const beat = await collections.transcribeJobs.updateOne(holder, { $set: { heartbeatAt: now() } });
+        return res.status(beat.matchedCount ? 200 : 409).json({ ok: !!beat.matchedCount });
+      }
       let events: any[] = job.events ?? [];
       for (const e of incoming) {
         if (!e || typeof e.event !== 'string') continue;
@@ -307,7 +418,7 @@ export function transcribeWorkerRoutes(collections: Collections, opts: Transcrib
         else events.push(e);
       }
       events = events.slice(-MAX_EVENTS);
-      await collections.transcribeJobs.updateOne({ _id: job._id }, { $set: { events, heartbeatAt: now() } });
+      await collections.transcribeJobs.updateOne(holder, { $set: { events, heartbeatAt: now() } });
       res.json({ ok: true });
     } catch (err) {
       console.error(err);
@@ -322,7 +433,7 @@ export function transcribeWorkerRoutes(collections: Collections, opts: Transcrib
       const t = now();
       if (req.body?.error) {
         const error = { code: String(req.body.error.code || 'failed'), message: String(req.body.error.message || '').slice(0, 2000) };
-        await collections.transcribeJobs.updateOne({ _id: job._id }, { $set: { status: 'failed', finishedAt: t, error } });
+        await collections.transcribeJobs.updateOne({ _id: job._id, worker: job.worker, status: 'running', saving: { $ne: true } }, { $set: { status: 'failed', finishedAt: t, error } });
         return res.json({ ok: true });
       }
       const piece = req.body?.piece;
@@ -336,16 +447,32 @@ export function transcribeWorkerRoutes(collections: Collections, opts: Transcrib
       insert.audioID = job.recordingId;
       insert.permissions = 'Private';
       insert.explicitPermissions = { edit: [], view: [], publicView: false };
+      if (job.inherit) {
+        const source = await collections.audioRecordings.findOne({ _id: oid(job.recordingId) });
+        if (source && isOwner(source as Permissioned, job.userID)) {
+          const ids = (xs: unknown) => Array.isArray(xs) ? xs.filter(x => typeof x === 'string' && oid(x)) : [];
+          insert.explicitPermissions.edit = ids(source.explicitPermissions?.edit);
+          insert.explicitPermissions.view = ids(source.explicitPermissions?.view);
+        }
+      }
       insert.dateCreated = t;
       insert.dateModified = t;
       insert.transcribedBy = { model: canonicalModel(job.params?.model), jobId: job._id.toString(), provenance: req.body?.provenance ?? null };
-      const result = await collections.transcriptions.insertOne(insert);
-      await collections.users.updateOne({ _id: new ObjectId(job.userID) }, { $push: { transcriptions: result.insertedId } } as any);
+      // Only one delivery can finish a claim. A concurrent cancellation wins if it arrived first.
+      const lock = await collections.transcribeJobs.updateOne(
+        { _id: job._id, status: 'running', worker: job.worker, saving: { $ne: true } },
+        { $set: { saving: true, heartbeatAt: t } },
+      );
+      if (!lock.matchedCount) return res.status(409).json({ error: 'Job already finishing or cancelled' });
+      // Stable key for a retried delivery after a crash between Mongo writes.
+      const pieceId = job._id;
+      await collections.transcriptions.updateOne({ _id: pieceId }, { $setOnInsert: insert }, { upsert: true });
+      await collections.users.updateOne({ _id: new ObjectId(job.userID) }, { $addToSet: { transcriptions: pieceId } } as any);
       await collections.transcribeJobs.updateOne(
         { _id: job._id },
-        { $set: { status: 'done', finishedAt: t, pieceId: result.insertedId.toString() } },
+        { $set: { status: 'done', finishedAt: t, pieceId: pieceId.toString() }, $unset: { saving: '' } },
       );
-      res.json({ ok: true, pieceId: result.insertedId });
+      res.json({ ok: true, pieceId });
     } catch (err) {
       console.error(err);
       res.status(500).json({ error: 'Internal server error' });
