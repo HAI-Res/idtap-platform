@@ -90,7 +90,7 @@
             </div>
             <div class='projectTeamTitle'>Undergraduate Researcher</div>
             <div class='projectTeamRow'>
-              Raymond Zhang<span class='affiliation'>UCSC</span>
+              Raymond Zhang<span class='affiliation'>MIT</span>
             </div>
           </div>
         </div>
