@@ -2,7 +2,7 @@ import { describe, test, expect, vi, beforeEach } from 'vitest';
 import express from 'express';
 import request from 'supertest';
 import { ObjectId } from 'mongodb';
-import { optionsFromEnv, transcribeUserRoutes, transcribeWorkerRoutes, FALLBACK_MS, MAX_RELEASES, STALE_MS } from '../../../server/transcribeRoutes';
+import { optionsFromEnv, transcribeUserRoutes, transcribeWorkerRoutes, MAX_RELEASES, OVERFLOW_MS, STALE_MS } from '../../../server/transcribeRoutes';
 
 import fs from 'fs';
 import os from 'os';
@@ -321,47 +321,66 @@ describe('Slurm corpus queue', () => {
     expect((await claim()).body.jobId).toEqual(id);
   });
 
-  test('a single request goes to the cluster when the cluster can run it, else to the always-on worker', async () => {
-    const post = (b: any) => request(app()).post('/api/transcribe').send({ recordingId: REC.toString(), tonic: 220, ...b });
-    const pools = [];
-    for (const b of [{}, { language: 'hin' }, { language: 'kmr-script_latin' }, { model: 'hindustani-lm-rl' }]) {
-      await post(b).expect(200);
-      const job = c.transcribeJobs.docs.at(-1);
-      pools.push(job.pool);
-      job.status = 'done';
-    }
-    expect(pools).toEqual(['slurm', 'slurm', undefined, undefined]);
-    opts.slurmToken = undefined;                                       // no cluster: everything as before
-    await post({}).expect(200);
-    expect(c.transcribeJobs.docs.at(-1).pool).toBeUndefined();
+  const single = (b: any = {}, sub?: string) => request(app(sub)).post('/api/transcribe').send({ recordingId: REC.toString(), tonic: 220, ...b });
+  const site = () => W(request(app()).post('/worker/claim')).send({ worker: 'w1', models: ['student', 'hindustani-lm-rl'] });
+  const wait = (ms: number) => { clock = new Date(+clock + ms); };
+
+  test('a single request goes to the always-on worker, and to the cluster only if that one does not take it', async () => {
+    const { jobId } = (await single().expect(200)).body;
+    wait(OVERFLOW_MS);
+    await demand().expect(200, { queued: 0, running: 0 });
+    await claim().expect(204);
+    expect((await site()).body.jobId).toBe(jobId);                     // free: it takes the song
+    c.audioRecordings.docs[0].explicitPermissions.view = [OTHER.toString()];
+    const second = (await single({}, 'other-sub').expect(200)).body;   // busy: the next song waits a minute
+    wait(OVERFLOW_MS);
+    await demand().expect(200, { queued: 0, running: 0 });
+    wait(1);
+    await demand().expect(200, { queued: 1, running: 0 });
+    expect((await claim()).body.jobId).toBe(second.jobId);
+    await demand().expect(200, { queued: 0, running: 1 });
+    await site().expect(204);
+    await W(request(app()).post(`/worker/job/${second.jobId}/events`)).set('X-IDTAP-Worker', 'g1').send({ events: [] }).expect(409);
+    await gpu(request(app()).post(`/worker/job/${second.jobId}/release`)).expect(200);
+    expect((await site()).body.jobId).toBe(second.jobId);              // handed back: whoever is free first
+    await demand().expect(200, { queued: 0, running: 0 });
   });
 
-  test('a single request is claimed before a batch that was queued earlier', async () => {
+  test('only what the cluster can run overflows, and nothing without a cluster', async () => {
+    const overflowing = [];
+    for (const b of [{}, { language: 'hin' }, { language: 'kmr-script_latin' }, { model: 'hindustani-lm-rl' }]) {
+      await single(b).expect(200);
+      wait(OVERFLOW_MS + 1);
+      overflowing.push((await demand()).body.queued);
+      c.transcribeJobs.docs.at(-1).status = 'done';
+    }
+    expect(overflowing).toEqual([1, 1, 0, 0]);
+    opts.slurmToken = undefined;
+    await single().expect(200);
+    expect(c.transcribeJobs.docs.at(-1).overflow).toBeUndefined();
+  });
+
+  test('a song on an always-on worker that died is picked up by the cluster', async () => {
+    const { jobId } = (await single()).body;
+    await site();
+    wait(STALE_MS + 1);
+    await demand().expect(200, { queued: 1, running: 0 });
+    expect((await claim()).body.jobId).toBe(jobId);
+  });
+
+  test('an overflowing song is claimed before a batch that was queued earlier; a batch never leaves the cluster', async () => {
     const _id = new ObjectId();
     c.audioRecordings.docs.push({ _id, userID: OWNER.toString() });
     await submit([row, { ...row, recordingId: _id.toString() }]).expect(200);
-    clock = new Date(+clock + 1000);
-    const single = { recordingId: REC.toString(), tonic: 220 };
     c.audioRecordings.docs[0].explicitPermissions.view = [OTHER.toString()];
-    const mine = (await request(app('other-sub')).post('/api/transcribe').send(single).expect(200)).body;
+    wait(1000);
+    const mine = (await single({}, 'other-sub').expect(200)).body;
     expect(mine.queuedAhead).toBe(0);
+    wait(OVERFLOW_MS + 1);
+    await demand().expect(200, { queued: 3, running: 0 });
     expect((await claim()).body.jobId).toBe(mine.jobId);
+    await site().expect(204);
     expect((await claim()).body.jobId).toBe(c.transcribeJobs.docs[0]._id.toString());
-  });
-
-  test('the always-on worker takes an overdue single request, and then the cluster cannot touch it', async () => {
-    const site = () => W(request(app()).post('/worker/claim')).send({ worker: 'w1', models: ['student'] });
-    const { jobId } = (await request(app()).post('/api/transcribe').send({ recordingId: REC.toString(), tonic: 220 })).body;
-    clock = new Date(+clock + FALLBACK_MS);
-    await site().expect(204);
-    clock = new Date(+clock + 1);
-    expect((await site()).body.jobId).toBe(jobId);
-    await demand().expect(200, { queued: 0, running: 0 });
-    await gpu(request(app()).post(`/worker/job/${jobId}/events`)).set('X-IDTAP-Worker', 'w1').send({ events: [] }).expect(409);
-    await W(request(app()).post(`/worker/job/${jobId}/result`)).send({ piece: { phraseGrid: [] } }).expect(200);
-    await submit().expect(200);                                        // a batch never moves over
-    clock = new Date(+clock + 10 * FALLBACK_MS);
-    await site().expect(204);
   });
 
   test('an interrupted worker hands its job back at once, without using up an attempt', async () => {
