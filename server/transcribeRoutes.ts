@@ -25,6 +25,11 @@
  *      GET  /worker/job/:id/audio
  *      POST /worker/job/:id/events
  *      POST /worker/job/:id/result
+ *      POST /worker/job/:id/release  (hand a job back before the worker is shut down)
+ *
+ * Which worker gets a job: batches go to the cluster workers (IDTAP_SLURM_TOKEN). A single request goes to the
+ * always-on worker (IDTAP_WORKER_TOKEN). If that one is busy or down, so that the request is still queued after
+ * OVERFLOW_MS, it is offered to the cluster as well, and whichever worker is ready first takes it.
  *
  * Who may start jobs: IDTAP_TRANSCRIBE_USERS, a comma-separated list of user
  * emails, or `*` for every signed-in user. Unset means nobody.
@@ -59,6 +64,10 @@ export const canonicalModel = (m: unknown): string => OLD_MODEL_IDS[String(m)] ?
  */
 export const LANGUAGES = ['hin', 'yue-jyutping', 'kmr-script_latin'] as const;
 
+/** What is installed on the cluster workers: one model, these languages (or none). */
+const SLURM_LANGUAGES: readonly unknown[] = [undefined, 'hin', 'yue-jyutping'];
+const runsOnSlurm = (model: Model, language: unknown) => model === 'syllable-refiner' && SLURM_LANGUAGES.includes(language);
+
 /** What the worker is sent, best first: [directory and extension under audio/, content type]. */
 const AUDIO_FORMATS: [string, string][] = [['wav', 'audio/wav'], ['opus', 'audio/ogg'], ['mp3', 'audio/mpeg']];
 
@@ -66,6 +75,10 @@ const AUDIO_FORMATS: [string, string][] = [['wav', 'audio/wav'], ['opus', 'audio
 export const STALE_MS = 10 * 60 * 1000;
 /** A job is tried this many times before it fails for good. */
 export const MAX_ATTEMPTS = 2;
+/** A single request still queued after this long is offered to the cluster too. An idle always-on worker asks every 5 s. */
+export const OVERFLOW_MS = 60 * 1000;
+/** Borrowed GPUs are taken back without notice. A job handed back this many times is no longer let off its attempts. */
+export const MAX_RELEASES = 30;
 /** Events kept per job (progress lines are replaced, not appended). */
 const MAX_EVENTS = 200;
 
@@ -139,6 +152,7 @@ export function transcribeUserRoutes(
 
   const batchAllowed = (email: string) => allowed(email) && opts.slurmToken &&
     opts.slurmToken !== opts.workerToken && opts.batchUsers?.includes(email);
+  const slurmEnabled = !!opts.slurmToken && opts.slurmToken !== opts.workerToken;
   const activeStates = ['queued', 'running'];
   const submit = (batch: boolean): express.RequestHandler => async (req, res) => {
     let lock: { _id: ObjectId; transcriptionLock: Date } | undefined;
@@ -191,7 +205,8 @@ export function transcribeUserRoutes(
         for (const k of ['title', 'raga'] as const) if (typeof b[k] === 'string' && b[k]) params[k] = String(b[k]).slice(0, 200);
         docs.push({ _id: new ObjectId(), userID: me.id, recordingId: recId.toString(), params,
           status: batch ? 'staging' : 'queued', attempts: 0, events: [], createdAt: now(),
-          ...(batch ? { batchId, pool: 'slurm' } : {}), inherit });
+          ...(batch ? { batchId, pool: 'slurm' } : {}),
+          ...(!batch && slurmEnabled && runsOnSlurm(model, b.language) ? { overflow: true } : {}), inherit });
       }
       // Serialize submissions across API replicas. A crashed request releases its lease after a minute.
       const t = now();
@@ -211,7 +226,7 @@ export function transcribeUserRoutes(
         return res.json({ batchId, jobIds: docs.map(d => d._id) });
       }
       const result = await collections.transcribeJobs.insertOne(docs[0]);
-      const ahead = await collections.transcribeJobs.countDocuments({ status: 'queued', pool: { $ne: 'slurm' }, _id: { $lt: result.insertedId } });
+      const ahead = await collections.transcribeJobs.countDocuments({ status: 'queued', batchId: { $exists: false }, _id: { $lt: result.insertedId } });
       res.json({ jobId: result.insertedId, queuedAhead: ahead });
     } catch (err) {
       console.error(err);
@@ -306,6 +321,8 @@ export function transcribeWorkerRoutes(collections: Collections, opts: Transcrib
   const router = express.Router();
   const now = opts.now ?? (() => new Date());
 
+  const SITE_POOL = { pool: { $ne: 'slurm' } }, SLURM_POOL = { pool: 'slurm' };
+
   router.use((req, res, next) => {
     if (!opts.workerToken) return res.status(404).end();
     const got = Buffer.from((req.headers.authorization || '').replace(/^Bearer /, ''));
@@ -314,13 +331,22 @@ export function transcribeWorkerRoutes(collections: Collections, opts: Transcrib
       const want = Buffer.from(secret);
       return got.length === want.length && crypto.timingSafeEqual(got, want);
     };
-    if (matches(opts.workerToken)) res.locals.scope = { pool: { $ne: 'slurm' } };
-    else if (matches(opts.slurmToken)) res.locals.scope = { pool: 'slurm' };
+    if (matches(opts.workerToken)) res.locals.scope = SITE_POOL;
+    else if (matches(opts.slurmToken)) res.locals.scope = SLURM_POOL;
     else return res.status(401).json({ error: 'bad worker token' });
     next();
   });
 
-  const recover = async (t: Date, scope: { pool: unknown }) => {
+  /** Queued jobs a cluster worker may take now; the always-on worker takes any single request (no batchId). */
+  const forCluster = (t: Date) => ({ status: 'queued', $or: [
+    { pool: 'slurm' }, { overflow: true, createdAt: { $lt: new Date(t.getTime() - OVERFLOW_MS) } }] });
+
+  // Both kinds of worker clean up after each other: when one is gone, nobody else would return its jobs to the queue.
+  const recover = async (t: Date) => {
+    await recoverPool(t, SITE_POOL);
+    await recoverPool(t, SLURM_POOL);
+  };
+  const recoverPool = async (t: Date, scope: { pool: unknown }) => {
     const stale = new Date(t.getTime() - STALE_MS);
     // a worker that went quiet: requeue its job, or fail it after the last attempt
     await collections.transcribeJobs.updateMany(
@@ -338,8 +364,11 @@ export function transcribeWorkerRoutes(collections: Collections, opts: Transcrib
     try {
       const scope = res.locals.scope;
       if (scope.pool !== 'slurm') return res.sendStatus(403);
-      await recover(now(), scope);
-      const queued = await collections.transcribeJobs.countDocuments({ ...scope, status: 'queued' });
+      const t = now();
+      await recover(t);
+      // Its last contact is the sign that something is still watching the queue (GET /transcribe/workers).
+      await collections.transcribeWorkers?.updateOne({ name: 'dispatcher', pool: 'slurm' }, { $set: { seenAt: t } }, { upsert: true });
+      const queued = await collections.transcribeJobs.countDocuments(forCluster(t));
       const running = await collections.transcribeJobs.countDocuments({ ...scope, status: 'running' });
       res.json({ queued, running });
     } catch (err) {
@@ -365,15 +394,19 @@ export function transcribeWorkerRoutes(collections: Collections, opts: Transcrib
       if (!worker || !models.length) return res.status(400).json({ error: 'worker and models are required' });
       const t = now();
       const scope = res.locals.scope;
-      await recover(t, scope);
+      await recover(t);
       await collections.transcribeWorkers?.updateOne({ name: worker, pool: scope.pool === 'slurm' ? 'slurm' : 'site' },
         { $set: { seenAt: t } }, { upsert: true });
-      const filter: Record<string, unknown> = { ...scope, status: 'queued', 'params.model': { $in: models } };
+      const slurm = scope.pool === 'slurm';
+      const filter: Record<string, unknown> = {
+        ...(slurm ? forCluster(t) : { status: 'queued', batchId: { $exists: false } }), 'params.model': { $in: models } };
       if (req.body?.canSeparate === false) filter['params.separate'] = false;
       const job = await collections.transcribeJobs.findOneAndUpdate(
         filter,
-        { $set: { status: 'running', worker, startedAt: t, heartbeatAt: t, events: [] }, $inc: { attempts: 1 } },
-        { sort: { createdAt: 1 }, returnDocument: 'after' },
+        // `pool` follows the kind of worker that took it, so the other kind cannot write to it.
+        { $set: { status: 'running', worker, pool: slurm ? 'slurm' : 'site', startedAt: t, heartbeatAt: t, events: [] }, $inc: { attempts: 1 } },
+        // No batchId sorts first: one person's request does not wait behind a whole batch.
+        { sort: { batchId: 1, createdAt: 1 }, returnDocument: 'after' },
       );
       const doc: any = job && 'value' in (job as any) ? (job as any).value : job;   // driver 5 and 6 differ
       if (!doc) return res.status(204).end();
@@ -422,6 +455,23 @@ export function transcribeWorkerRoutes(collections: Collections, opts: Transcrib
       events = events.slice(-MAX_EVENTS);
       await collections.transcribeJobs.updateOne(holder, { $set: { events, heartbeatAt: now() } });
       res.json({ ok: true });
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  });
+
+  // A borrowed GPU is about to be taken back: requeue at once instead of after STALE_MS. The interruption is not
+  // the job's fault, so it does not use up an attempt. Past the limit the lease expires in the usual way.
+  router.post('/job/:id/release', async (req, res) => {
+    try {
+      const job = await held(req);
+      if (!job || (job.released ?? 0) >= MAX_RELEASES) return res.status(409).json({ error: 'Job not released' });
+      const r = await collections.transcribeJobs.updateOne(
+        { _id: job._id, status: 'running', worker: job.worker, saving: { $ne: true } },
+        { $set: { status: 'queued', events: [] }, $unset: { worker: '' }, $inc: { attempts: -1, released: 1 } },
+      );
+      res.status(r.matchedCount ? 200 : 409).json({ ok: !!r.matchedCount });
     } catch (err) {
       console.error(err);
       res.status(500).json({ error: 'Internal server error' });

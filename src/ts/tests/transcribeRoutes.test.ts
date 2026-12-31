@@ -2,7 +2,7 @@ import { describe, test, expect, vi, beforeEach } from 'vitest';
 import express from 'express';
 import request from 'supertest';
 import { ObjectId } from 'mongodb';
-import { optionsFromEnv, transcribeUserRoutes, transcribeWorkerRoutes, STALE_MS } from '../../../server/transcribeRoutes';
+import { optionsFromEnv, transcribeUserRoutes, transcribeWorkerRoutes, MAX_RELEASES, OVERFLOW_MS, STALE_MS } from '../../../server/transcribeRoutes';
 
 import fs from 'fs';
 import os from 'os';
@@ -41,8 +41,16 @@ const coll = (docs: any[] = []) => ({
   countDocuments: async (q: any) => docs.filter(d => match(d, q)).length,
   updateOne: async (q: any, u: any, opts?: any) => { let d = docs.find(x => match(x, q)); if (!d && opts?.upsert) { d = { ...q, ...u.$setOnInsert }; docs.push(d); } if (d) apply(d, u); return { matchedCount: d ? 1 : 0 }; },
   updateMany: async (q: any, u: any) => { const m = docs.filter(x => match(x, q)); m.forEach(d => apply(d, u)); return { matchedCount: m.length }; },
-  findOneAndUpdate: async (q: any, u: any) => {
-    const d = docs.filter(x => match(x, q)).sort((a, b) => a.createdAt - b.createdAt)[0];
+  findOneAndUpdate: async (q: any, u: any, o: any) => {
+    // like Mongo: keys in order, a missing value first
+    const by = (a: any, b: any) => {
+      for (const k of Object.keys(o.sort)) {
+        if (a[k] === b[k]) continue;
+        return a[k] === undefined || (b[k] !== undefined && a[k] < b[k]) ? -1 : 1;
+      }
+      return 0;
+    };
+    const d = docs.filter(x => match(x, q)).sort(by)[0];
     if (d) apply(d, u);
     return d ?? null;
   },
@@ -297,7 +305,7 @@ describe('Slurm corpus queue', () => {
     await demand().expect(200, { queued: 0, running: 0 });
     await gpu(request(app()).post('/worker/job/' + ids[0].body.jobId + '/result')).send({ piece: { phraseGrid: [] } }).expect(409);
     const workers = (await request(app()).get('/api/transcribe/workers')).body.workers;
-    expect(workers.map((w: any) => w.name)).toEqual(['w1', 'g1']);
+    expect(workers.map((w: any) => w.name)).toEqual(['dispatcher', 'w1', 'g1']);
     await request(app('other-sub')).get('/api/transcribe/workers').expect(403);
   });
 
@@ -311,6 +319,88 @@ describe('Slurm corpus queue', () => {
     clock = new Date(+clock + STALE_MS);
     await demand().expect(200, { queued: 1, running: 0 });
     expect((await claim()).body.jobId).toEqual(id);
+  });
+
+  const single = (b: any = {}, sub?: string) => request(app(sub)).post('/api/transcribe').send({ recordingId: REC.toString(), tonic: 220, ...b });
+  const site = () => W(request(app()).post('/worker/claim')).send({ worker: 'w1', models: ['student', 'hindustani-lm-rl'] });
+  const wait = (ms: number) => { clock = new Date(+clock + ms); };
+
+  test('a single request goes to the always-on worker, and to the cluster only if that one does not take it', async () => {
+    const { jobId } = (await single().expect(200)).body;
+    wait(OVERFLOW_MS);
+    await demand().expect(200, { queued: 0, running: 0 });
+    await claim().expect(204);
+    expect((await site()).body.jobId).toBe(jobId);                     // free: it takes the song
+    c.audioRecordings.docs[0].explicitPermissions.view = [OTHER.toString()];
+    const second = (await single({}, 'other-sub').expect(200)).body;   // busy: the next song waits a minute
+    wait(OVERFLOW_MS);
+    await demand().expect(200, { queued: 0, running: 0 });
+    wait(1);
+    await demand().expect(200, { queued: 1, running: 0 });
+    expect((await claim()).body.jobId).toBe(second.jobId);
+    await demand().expect(200, { queued: 0, running: 1 });
+    await site().expect(204);
+    await W(request(app()).post(`/worker/job/${second.jobId}/events`)).set('X-IDTAP-Worker', 'g1').send({ events: [] }).expect(409);
+    await gpu(request(app()).post(`/worker/job/${second.jobId}/release`)).expect(200);
+    expect((await site()).body.jobId).toBe(second.jobId);              // handed back: whoever is free first
+    await demand().expect(200, { queued: 0, running: 0 });
+  });
+
+  test('only what the cluster can run overflows, and nothing without a cluster', async () => {
+    const overflowing = [];
+    for (const b of [{}, { language: 'hin' }, { language: 'kmr-script_latin' }, { model: 'hindustani-lm-rl' }]) {
+      await single(b).expect(200);
+      wait(OVERFLOW_MS + 1);
+      overflowing.push((await demand()).body.queued);
+      c.transcribeJobs.docs.at(-1).status = 'done';
+    }
+    expect(overflowing).toEqual([1, 1, 0, 0]);
+    opts.slurmToken = undefined;
+    await single().expect(200);
+    expect(c.transcribeJobs.docs.at(-1).overflow).toBeUndefined();
+  });
+
+  test('a song on an always-on worker that died is picked up by the cluster', async () => {
+    const { jobId } = (await single()).body;
+    await site();
+    wait(STALE_MS + 1);
+    await demand().expect(200, { queued: 1, running: 0 });
+    expect((await claim()).body.jobId).toBe(jobId);
+  });
+
+  test('an overflowing song is claimed before a batch that was queued earlier; a batch never leaves the cluster', async () => {
+    const _id = new ObjectId();
+    c.audioRecordings.docs.push({ _id, userID: OWNER.toString() });
+    await submit([row, { ...row, recordingId: _id.toString() }]).expect(200);
+    c.audioRecordings.docs[0].explicitPermissions.view = [OTHER.toString()];
+    wait(1000);
+    const mine = (await single({}, 'other-sub').expect(200)).body;
+    expect(mine.queuedAhead).toBe(0);
+    wait(OVERFLOW_MS + 1);
+    await demand().expect(200, { queued: 3, running: 0 });
+    expect((await claim()).body.jobId).toBe(mine.jobId);
+    await site().expect(204);
+    expect((await claim()).body.jobId).toBe(c.transcribeJobs.docs[0]._id.toString());
+  });
+
+  test('an interrupted worker hands its job back at once, without using up an attempt', async () => {
+    await submit();
+    const release = (id: string, who = 'g1') => gpu(request(app()).post(`/worker/job/${id}/release`)).set('X-IDTAP-Worker', who);
+    const id = (await claim()).body.jobId;
+    await release(id, 'g2').expect(409);
+    await release(id).expect(200);
+    await release(id).expect(409);                                     // no longer held
+    await demand().expect(200, { queued: 1, running: 0 });
+    expect(c.transcribeJobs.docs[0]).toMatchObject({ attempts: 0, released: 1, status: 'queued' });
+    await claim();
+    c.transcribeJobs.docs[0].saving = true;                            // the result is already being stored
+    await release(id).expect(409);
+    delete c.transcribeJobs.docs[0].saving;
+    c.transcribeJobs.docs[0].released = MAX_RELEASES;
+    await release(id).expect(409);
+    await request(app()).post(`/api/transcribe/${id}/cancel`).expect(200);
+    await release(id).expect(409);
+    expect(c.transcribeJobs.docs[0].status).toBe('cancelled');
   });
 
   test('copies current named permissions, never public access or worker-supplied sharing', async () => {
